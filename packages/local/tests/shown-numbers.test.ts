@@ -39,6 +39,22 @@ describe("ShownNumbers", () => {
     expect(shows(text, value)).toBe(false);
   });
 
+  test.each([
+    ["已售1.2万件", 12000], ["0.14萬", 1400], ["2.3亿次", 230000000], ["−3.5万円", -35000],
+    ["1億2,000万円", 120000000], ["3億 5萬", 300050000], ["3万5千円", 35000],
+    ["2万亿元", 2000000000000], ["2千萬", 20000000], ["5百万円", 5000000], ["1万 2万", 20000], ["1.2万", 1.2],
+  ])("Chinese and Japanese units: %s shows %d", (text, value) => {
+    expect(shows(text, value)).toBe(true);
+  });
+
+  test.each([
+    ["1.2万", 20000], ["1.2万", 120000], ["1億2,000万", 100000000], ["1億2,000万", 20000000],
+    ["1万 2万", 30000], ["2万 1亿", 100020000], ["1億\n2万", 100020000], ["1억 2万", 100020000],
+    ["3千米", 3000], ["3千克", 3000], ["3万元 5千元", 35000], ["2千万", 2000], ["2万亿元", 20000], ["3万 5千克", 35000],
+  ])("Chinese and Japanese units: %s does not show %d", (text, value) => {
+    expect(shows(text, value)).toBe(false);
+  });
+
   test("rejects non-finite numbers and overflowing digit strings", () => {
     const huge = "9".repeat(310);
     expect(shows("$1,299", Number.NaN)).toBe(false);

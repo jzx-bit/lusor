@@ -12,11 +12,15 @@ const DIALLED = /\+?\(?\d[\d ()-]{5,38}\d/g;
 const MIN_DIALLED_DIGITS = 7;
 const COUNT = `(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?${SPACE}?`;
 const GAP = "[ \\t\\u00a0\\u202f]*";
-const KOREAN_ZEROS: Record<string, number> = { 천억: 11, 억: 8, 천만: 7, 만: 4, 천: 3 };
-const KOREAN_PART = new RegExp(`(${COUNT})(천?[만억]|천)`, "g");
+const UNIT_ZEROS: Record<string, number> = { 천: 3, 만: 4, 억: 8, 百: 2, 千: 3, 万: 4, 萬: 4, 亿: 8, 億: 8 };
+const SCALED_PART = new RegExp(`(${COUNT})(천?[만억]|천|[百千万萬]?[亿億]|[百千]?[万萬]|千)`, "g");
 // Units only get smaller within one amount: "3만 5천" is one number, "1만 2만" is two.
 const KOREAN = new RegExp(
   `(?<!\\d)(?=${COUNT}[천만억])(?:${COUNT}천?억${GAP})?(?:${COUNT}천?만${GAP})?(?:${COUNT}천(?![만억]))?`, "g",
+);
+// Keep scripts separate. Only read 千 after a larger unit, so "3千米" is not a count of 3000.
+const HAN = new RegExp(
+  `(?<![\\d.])(?=${COUNT}[百千]?[亿億万萬])(?:${COUNT}[百千万萬]?[亿億]${GAP})?(?:${COUNT}[百千]?[万萬]${GAP})?(?:${COUNT}千(?![万萬亿億米克瓦]))?`, "g",
 );
 
 /** The values a written number can stand for. "1.299" is 1.299 or 1299, since the page does not say which way it writes numbers. */
@@ -36,12 +40,14 @@ function readings(token: string): number[] {
   return out;
 }
 
-/** "3만 5천" is 35000: each count times its unit, added up. */
-function koreanValue(amount: string): number {
+/** "3만 5천" and "3万5千" both show 35000. */
+function scaledValue(amount: string): number {
   let total = 0;
-  for (const [, count, unit] of amount.matchAll(KOREAN_PART)) {
+  for (const [, count, unit] of amount.matchAll(SCALED_PART)) {
+    let zeros = 0;
+    for (const character of unit!) zeros += UNIT_ZEROS[character]!;
     // INVARIANT: scale by exponent, not multiplication, because 0.14 * 10000 is 1400.0000000000002.
-    total += Number(`${count!.replace(/[^\d.]/g, "")}e${KOREAN_ZEROS[unit!]}`);
+    total += Number(`${count!.replace(/[^\d.]/g, "")}e${zeros}`);
   }
   return total;
 }
@@ -62,11 +68,13 @@ export class ShownNumbers {
         if (NEGATIVE.test(before) && Number.isFinite(-value)) this.values.add(-value);
       }
     }
-    for (const match of text.matchAll(KOREAN)) {
-      const value = koreanValue(match[0]);
-      if (!Number.isFinite(value)) continue;
-      this.values.add(value);
-      if (NEGATIVE.test(text.slice(Math.max(0, match.index - 6), match.index))) this.values.add(-value);
+    for (const pattern of [KOREAN, HAN]) {
+      for (const match of text.matchAll(pattern)) {
+        const value = scaledValue(match[0]);
+        if (!Number.isFinite(value)) continue;
+        this.values.add(value);
+        if (NEGATIVE.test(text.slice(Math.max(0, match.index - 6), match.index))) this.values.add(-value);
+      }
     }
     for (const [run] of text.matchAll(DIALLED)) this.dialled.add(run.replace(/\D/g, ""));
   }
