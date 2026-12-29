@@ -24,9 +24,10 @@ import {
 export const DOCTOR_USAGE = `lusor doctor: check local device tools, model keys, Lusor Cloud auth, and MCP client setup.
 
 Usage:
-  lusor doctor [--wda-url <url>] [--model <provider/model>] [--cloud]
+  lusor doctor [--check-input] [--wda-url <url>] [--model <provider/model>] [--cloud]
 
 Options:
+  --check-input             Send KEYCODE_UNKNOWN (0) to each authorized Android device to test simulated input
   --wda-url <url>           Probe a specific iPhone WebDriverAgent URL instead of LUSOR_WDA_URL or http://127.0.0.1:8100
   --model <provider/model>  Check API key readiness for this model instead of the default (deepseek/deepseek-flash)
   --cloud                   Require Lusor Cloud API readiness (LUSOR_API_KEY) for exit code 0
@@ -85,6 +86,7 @@ export interface ExecResult {
 export type ExecFn = (file: string, args: readonly string[], timeoutMs: number) => Promise<ExecResult>;
 
 export interface DoctorOptions {
+  readonly checkInput?: boolean;
   readonly wdaUrl?: string;
   readonly model?: string;
   readonly cloud?: boolean;
@@ -138,6 +140,7 @@ const PROVIDER_ENV_HINTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const DOCTOR_FLAGS = {
+  "check-input": { type: "boolean" },
   "wda-url": { type: "string" },
   model: { type: "string" },
   cloud: { type: "boolean" },
@@ -224,7 +227,16 @@ function adbFailureReason(output: string): string {
   return fatal ?? lines.find((line) => !line.startsWith("* ")) ?? lines[0] ?? "unknown error";
 }
 
-async function checkAdb(execImpl: ExecFn): Promise<DoctorCheck> {
+async function probeAdbInput(execImpl: ExecFn, serial: string): Promise<"blocked" | "unknown" | "ok"> {
+  const result = await execImpl("adb", ["-s", serial, "shell", "input", "keyevent", "0"], ADB_TIMEOUT_MS);
+  // Check both streams for a permission denial even if adb reports success.
+  const output = `${result.stdout}\n${result.stderr}`;
+  if (output.includes("INJECT_EVENTS")) return "blocked";
+  if (!result.ok || /Exception|\bError\b/.test(output)) return "unknown";
+  return "ok";
+}
+
+async function checkAdb(execImpl: ExecFn, checkInput: boolean): Promise<DoctorCheck> {
   const result = await execImpl("adb", ["devices", "-l"], ADB_TIMEOUT_MS);
   if (result.notFound) {
     return {
@@ -250,12 +262,13 @@ async function checkAdb(execImpl: ExecFn): Promise<DoctorCheck> {
     };
   }
 
-  const devices = parseAdbDevices(result.stdout).map(({ serial, state, model }) => ({
+  const devices = await Promise.all(parseAdbDevices(result.stdout).map(async ({ serial, state, model }) => ({
     serial,
     state,
     connection: classifyAdbConnection(serial),
     ...(model ? { model } : {}),
-  }));
+    ...(checkInput && state === "device" ? { input: await probeAdbInput(execImpl, serial) } : {}),
+  })));
   const authorized = devices.filter((device) => device.state === "device");
   const other = devices.filter((device) => device.state !== "device");
   const meta = {
@@ -270,12 +283,26 @@ async function checkAdb(execImpl: ExecFn): Promise<DoctorCheck> {
       .map((device) => (device.model ? `${device.serial} (${device.model}, ${device.connection})` : `${device.serial} (${device.connection})`))
       .join(", ");
     const extra = other.length > 0 ? `; ${other.length} other (${other.map((d) => `${d.serial}: ${d.state}`).join(", ")})` : "";
+    const detail = [`${authorized.length} authorized Android device${authorized.length === 1 ? "" : "s"}: ${summaryList}${extra}`];
+    const fixes = new Set<string>();
+    for (const { serial, input } of authorized) {
+      if (input === "blocked") {
+        detail.push(`${serial} blocks simulated input (INJECT_EVENTS)`);
+        fixes.add('On Xiaomi phones, check that "USB debugging (Security settings)" is on in Developer options.');
+      } else if (input === "unknown") {
+        detail.push(`could not verify simulated input on ${serial}`);
+        fixes.add("Check the adb connection and re-run lusor doctor --check-input.");
+      } else if (input === "ok") {
+        detail.push(`${serial} accepted simulated input`);
+      }
+    }
     return {
       id: "adb",
       label: "Android (adb)",
-      status: "ok",
-      detail: `${authorized.length} authorized Android device${authorized.length === 1 ? "" : "s"}: ${summaryList}${extra}`,
-      meta,
+      status: fixes.size ? "warn" : "ok",
+      detail: detail.join(". "),
+      ...(fixes.size ? { fix: [...fixes].join(" ") } : {}),
+      meta: checkInput ? { ...meta, inputReady: authorized.some((device) => device.input === "ok") } : meta,
     };
   }
 
@@ -901,6 +928,10 @@ function buildSummary(ready: DoctorReady, cloudRequired: boolean, checks: readon
   if (modes.length > 0) {
     return `Ready for ${modes.join(", ")}.`;
   }
+  if (checks.some((check) => check.id === "adb" && check.meta?.inputReady === false) &&
+      !checks.some((check) => check.id === "ios_wda" && check.status === "ok")) {
+    return "Not ready: no Android device passed the simulated input check. See the Android (adb) check for details.";
+  }
   if (ready.mcpConfigured) {
     return "Not ready: MCP is configured, but sign-in is completed inside your AI client (or export LUSOR_API_KEY for API-key auth); for local runs connect a phone and set a model key.";
   }
@@ -929,7 +960,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   const modelKeyCheck = checkModelKey(options, env);
 
   const [adbCheck, iosWdaCheck, ffmpegCheck, cloudApiCheck, mcpAuthCheck] = await Promise.all([
-    checkAdb(execImpl),
+    checkAdb(execImpl, options.checkInput === true),
     checkIosWda(options, env, fetchImpl, whichImpl),
     checkFfmpeg(execImpl),
     checkCloudApi(options, env, fetchImpl),
@@ -947,7 +978,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   ];
 
   const runtimeOk = runtimeCheck.status === "ok";
-  const hasLocalPhone = adbCheck.status === "ok" || iosWdaCheck.status === "ok";
+  const hasLocalPhone = adbCheck.status === "ok" || adbCheck.meta?.inputReady === true || iosWdaCheck.status === "ok";
   const ready: DoctorReady = {
     local: runtimeOk && hasLocalPhone && modelKeyCheck.status === "ok",
     cloud: runtimeOk && cloudApiCheck.status === "ok",
@@ -991,8 +1022,8 @@ export async function runDoctorCommand(argv: string[], overrides: Partial<Doctor
       if (!(token.name in DOCTOR_FLAGS)) {
         throw new DoctorRefusal("unsupported_option", `--${token.name} is not an option of lusor doctor`);
       }
-      if (token.name === "cloud") {
-        if (token.value !== undefined) throw new DoctorRefusal("bad_request", "--cloud takes no value");
+      if (token.name === "cloud" || token.name === "check-input") {
+        if (token.value !== undefined) throw new DoctorRefusal("bad_request", `--${token.name} takes no value`);
         continue;
       }
       if (token.name === "wda-url" || token.name === "model") {
@@ -1008,6 +1039,7 @@ export async function runDoctorCommand(argv: string[], overrides: Partial<Doctor
 
     const report = await runDoctor({
       ...overrides,
+      checkInput: values["check-input"] === true || overrides.checkInput === true,
       wdaUrl: typeof values["wda-url"] === "string" ? values["wda-url"] : overrides.wdaUrl,
       model: typeof values.model === "string" ? values.model : overrides.model,
       cloud: values.cloud === true || overrides.cloud === true,

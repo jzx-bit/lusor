@@ -609,6 +609,11 @@ describe("runDoctor", () => {
     try {
       expect(await runDoctorCommand(["--help"])).toBe(0);
       expect(captured).toContain("lusor doctor:");
+      expect(captured).toContain("--check-input");
+
+      captured = "";
+      expect(await runDoctorCommand(["--check-input=false"])).toBe(2);
+      expect(JSON.parse(captured).error).toContain("--check-input takes no value");
 
       captured = "";
       expect(await runDoctorCommand(["--unknown-flag"], { homeDir: home, cwd })).toBe(2);
@@ -623,6 +628,84 @@ describe("runDoctor", () => {
     } finally {
       process.stdout.write = origWrite;
     }
+  });
+});
+
+describe("doctor --check-input", () => {
+  const denied = "java.lang.SecurityException: Injecting input events requires the INJECT_EVENTS permission.";
+
+  async function diagnose(lines: string[], responses: Record<string, Awaited<ReturnType<ExecFn>>>, checkInput?: boolean) {
+    const calls: string[][] = [];
+    const report = await runDoctor({
+      checkInput,
+      homeDir: makeTempDir(),
+      cwd: makeTempDir(),
+      env: { DEEPSEEK_API_KEY: "sk-test" },
+      whichImpl: () => undefined,
+      fetchImpl: mockFetch({}),
+      execImpl: async (file, args) => {
+        if (file !== "adb") return { ok: false, code: null, stdout: "", stderr: "", notFound: true };
+        calls.push([...args]);
+        if (args[0] === "devices") {
+          return { ok: true, code: 0, stdout: ["List of devices attached", ...lines].join("\n"), stderr: "" };
+        }
+        return responses[args[1]!]!;
+      },
+    });
+    return { calls, report, adb: report.checks.find((check) => check.id === "adb")! };
+  }
+
+  test("keeps the default read-only and skips phones without authorization", async () => {
+    const normal = await diagnose(["phone device"], {});
+    expect(normal.calls).toEqual([["devices", "-l"]]);
+    expect(normal.report.ready.local).toBe(true);
+    const offline = await diagnose(["phone offline", "other unauthorized"], {}, true);
+    expect(offline.calls).toEqual([["devices", "-l"]]);
+    expect(offline.adb.fix).toContain("authorization prompt");
+  });
+
+  test("warns about refused input even when adb exits successfully", async () => {
+    const { adb, report } = await diagnose(["phone device"], {
+      phone: { ok: true, code: 0, stdout: denied, stderr: "" },
+    }, true);
+    expect(adb.status).toBe("warn");
+    expect(adb.detail).toContain("phone blocks simulated input");
+    expect(adb.fix).toContain("USB debugging (Security settings)");
+    expect(report.ready.local).toBe(false);
+    expect(report.ok).toBe(false);
+    expect(report.summary).toContain("no Android device passed");
+  });
+
+  test("targets each authorized serial once and keeps a working phone usable", async () => {
+    const { calls, adb, report } = await diagnose(["usb device", "other offline", "wifi:5555 device", "pending unauthorized"], {
+      usb: { ok: false, code: 1, stdout: "", stderr: denied },
+      "wifi:5555": { ok: true, code: 0, stdout: "", stderr: "" },
+    }, true);
+    expect(calls).toEqual([
+      ["devices", "-l"],
+      ["-s", "usb", "shell", "input", "keyevent", "0"],
+      ["-s", "wifi:5555", "shell", "input", "keyevent", "0"],
+    ]);
+    expect(adb.status).toBe("warn");
+    expect(adb.detail).toContain("usb blocks simulated input");
+    expect(adb.detail).toContain("wifi:5555 accepted simulated input");
+    expect(adb.meta?.devices).toEqual([
+      { serial: "usb", state: "device", connection: "usb", input: "blocked" },
+      { serial: "other", state: "offline", connection: "usb" },
+      { serial: "wifi:5555", state: "device", connection: "wifi", input: "ok" },
+      { serial: "pending", state: "unauthorized", connection: "usb" },
+    ]);
+    expect(report.ready.local).toBe(true);
+  });
+
+  test("does not diagnose a permission denial when the probe times out", async () => {
+    const { adb, report } = await diagnose(["phone device"], {
+      phone: { ok: false, code: null, stdout: "", stderr: "timeout" },
+    }, true);
+    expect(adb.status).toBe("warn");
+    expect(adb.detail).toContain("could not verify simulated input on phone");
+    expect(adb.fix).not.toContain("Xiaomi");
+    expect(report.ready.local).toBe(false);
   });
 });
 

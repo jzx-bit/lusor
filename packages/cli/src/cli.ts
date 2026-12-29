@@ -39,7 +39,7 @@ Usage:
   lusor map <app://address> --cloud [--device <id>] [--search <words>] [--limit <n>]
   lusor search "<query>" --cloud --app <tiktok|instagram|youtube> [--device <id>] [--limit <n>]
   lusor browser [--device <id>] [--port <n>] [--cloud]
-  lusor doctor [--wda-url <url>] [--model <provider/model>] [--cloud]
+  lusor doctor [--check-input] [--wda-url <url>] [--model <provider/model>] [--cloud]
   lusor init [--all] [--client <list>] [--auth <oauth|api-key>] [--scope <user|project>] [--dry-run]
   lusor skills <list|install> [--lang <en|ko>] [--group <core|apps|kits|all>] [--skill <name>...]
                [--agent <claude|cursor|codex|pi|agents>] [--scope <user|project>] [--target <dir>] [--source <dir>]

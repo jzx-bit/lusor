@@ -23,6 +23,18 @@ Installing `lusor-ai` globally adds the `lusor` command (and `lusor-ai`) to your
 
 `lusor-ai` needs Node 22.19 or later, or Bun. With Bun, run it as `bunx --bun lusor-ai`: `--bun` makes Bun run the command itself, so it works without Node and when an older Node is on your `PATH`.
 
+## Check Android input
+
+`npx lusor-ai doctor` checks Android connectivity without sending input. To test whether
+Android accepts simulated input, run `npx lusor-ai doctor --check-input`. This sends
+one `KEYCODE_UNKNOWN` event (`adb shell input keyevent 0`) to **each authorized Android
+device**, including emulators and wireless connections. Disconnect any devices you
+want to exclude first.
+
+The Android check warns if a device blocks input or the probe fails. With this flag,
+only Android devices that pass the probe count toward local readiness. A successful
+probe does not guarantee that every app will accept taps or text.
+
 ## Run on your own phone
 
 You need:
