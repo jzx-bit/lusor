@@ -19,7 +19,7 @@ import {
 import {
   CLIP_HELPER_CLASS, CLIP_HELPER_DEX_BASE64, CLIP_HELPER_DEX_SHA256,
 } from "./android-clip-helper/clip-helper-dex.js";
-import { parseUiautomatorXml, uiautomatorPackage, uiautomatorRotation, type ScreenSize } from "./uiautomator.js";
+import { activeWindowXml, parseUiautomatorXml, uiautomatorPackage, uiautomatorRotation, type ScreenSize } from "./uiautomator.js";
 import { benchTrace } from "../bench-trace.js";
 
 interface AdbResult {
@@ -655,10 +655,11 @@ export class AdbDriver implements DeviceDriver {
   }
 
   private async dumpXml(signal?: AbortSignal): Promise<string> {
-    const first = await this.adb(["exec-out", "uiautomator", "dump", "/dev/tty"], signal, CAPTURE_TIMEOUT_MS);
+    const first = await this.adb(["exec-out", "uiautomator", "dump", "--windows", "/dev/tty"], signal, CAPTURE_TIMEOUT_MS);
     const direct = first.stdout.toString("utf8");
-    const end = direct.lastIndexOf("</hierarchy>");
-    if (end >= 0) return direct.slice(direct.indexOf("<"), end + "</hierarchy>".length);
+    const selected = activeWindowXml(direct);
+    if (selected) return selected;
+    // Keep the file-based retry single-window. Never persist a multi-window dump.
     const notIdle = `${direct}\n${first.stderr}`.includes(NOT_IDLE);
     const dumpPath = `${pinnedFileConfinement.runtimeRoot}lusor-ui-${randomUUID()}.xml`;
     try {

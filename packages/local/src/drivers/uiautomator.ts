@@ -26,6 +26,79 @@ function attributes(raw: string): Map<string, string> {
   return out;
 }
 
+interface WindowTree {
+  id: string;
+  parentId: string | undefined;
+  layer: number;
+  type: string | undefined;
+  pkg: string | undefined;
+  xml: string;
+}
+
+/** Keep the active tree and its attached application popups on the default display. */
+export function activeWindowXml(dump: string): string | undefined {
+  // Older versions can ignore --windows. Accept only a single hierarchy in that case.
+  const document = dump.replace(/^\s*(?:<\?xml[^>]*>\s*)?/, "");
+  if (document.startsWith("<hierarchy")) {
+    const end = document.indexOf("</hierarchy>");
+    if (end < 0 || document.includes("<hierarchy", 1)) return undefined;
+    return document.slice(0, end + "</hierarchy>".length);
+  }
+  if (!document.startsWith("<displays>") || !document.includes("</displays>")) return undefined;
+  const display = /<display\s+id="0"\s*>([\s\S]*?)<\/display>/.exec(document)?.[1];
+  if (!display) return undefined;
+
+  // Android emits a popup both at the top level and inside its parent, before the parent's
+  // hierarchy. Only the nested copy proves ownership, even if two activities share a package.
+  let active: WindowTree | undefined;
+  const children = new Map<string, WindowTree>();
+  const stack: Map<string, string>[] = [];
+  const tags = /<(\/?)(window|hierarchy)\b([^>]*?)(\/?)>/g;
+  let start: number | undefined;
+  for (const match of display.matchAll(tags)) {
+    const [, closing, tag, raw, selfClosing] = match;
+    if (selfClosing) continue;
+    if (tag === "window") {
+      if (start !== undefined || (closing && !stack.length)) return undefined;
+      if (closing) stack.pop();
+      else stack.push(attributes(raw!));
+    } else if (!closing) {
+      if (start !== undefined) return undefined;
+      start = match.index;
+    } else {
+      if (start === undefined) return undefined;
+      const xml = display.slice(start, match.index + match[0].length);
+      start = undefined;
+      const window = stack.at(-1);
+      const id = window?.get("id");
+      const parent = stack.at(-2);
+      const isActive = window?.get("active") === "true";
+      if (!window || !id || (!isActive && parent?.get("active") !== "true")) continue;
+      const root = /<node\b([^>]*)>/.exec(xml);
+      if (!root) continue;
+      const tree = {
+        id,
+        parentId: parent?.get("id"),
+        layer: Number(window.get("layer")),
+        type: window.get("type"),
+        pkg: attributes(root[1]!).get("package"),
+        xml,
+      };
+      if (isActive) {
+        if (active && active.id !== id) return undefined;
+        active = tree;
+      } else {
+        children.set(id, tree);
+      }
+    }
+  }
+  if (stack.length || start !== undefined) return undefined;
+  if (!active?.pkg || active.type !== "TYPE_APPLICATION") return active?.xml;
+  const overlays = [...children.values()].filter((tree) => tree.parentId === active.id && tree.type === "TYPE_APPLICATION" &&
+    tree.layer > active.layer && tree.pkg === active.pkg);
+  return active.xml + overlays.sort((a, b) => a.layer - b.layer).map((tree) => tree.xml).join("");
+}
+
 function parseBounds(raw: string | undefined): Bounds | null {
   const m = raw ? BOUNDS.exec(raw) : null;
   return m ? { left: Number(m[1]), top: Number(m[2]), right: Number(m[3]), bottom: Number(m[4]) } : null;

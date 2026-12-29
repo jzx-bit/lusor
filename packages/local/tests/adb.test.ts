@@ -7,7 +7,7 @@ import { readClipboard, writeClipboard } from "../src/clipboard.js";
 import type { ClipboardOutcome, OpenIntentOutcome, OpenIntentRequest } from "../src/device-driver.js";
 import { AdbDriver, parseAndroidWindowLockState } from "../src/drivers/adb.js";
 import { CLIP_HELPER_CLASS, CLIP_HELPER_DEX_SHA256 } from "../src/drivers/android-clip-helper/clip-helper-dex.js";
-import { parseUiautomatorXml, uiautomatorRotation } from "../src/drivers/uiautomator.js";
+import { activeWindowXml, parseUiautomatorXml, uiautomatorRotation } from "../src/drivers/uiautomator.js";
 import { CLIPBOARD_MAX_BYTES } from "../src/shortcuts.js";
 
 const dir = mkdtempSync(join(tmpdir(), "lusor-adb-"));
@@ -361,6 +361,58 @@ describe("AdbDriver shell command failures", () => {
 });
 
 describe("AdbDriver capture", () => {
+  // Android lists a PopupWindow both above the activity and as a child of it.
+  const tree = (text: string, pkg = "demo.editor", rotation = 0) =>
+    `<hierarchy rotation="${rotation}"><node package="${pkg}" bounds="[0,0][300,300]" text="${text}" /></hierarchy>`;
+  const win = (id: number, layer: number, body: string, active = false, type = "TYPE_APPLICATION") =>
+    `<window id="${id}" layer="${layer}" active="${active}" type="${type}">${body}</window>`;
+
+  test("reads the active app's higher popup once and excludes unrelated windows", async () => {
+    const popup = win(12, 2, `<hierarchy rotation="1"><node package="demo.editor" bounds="[0,0][600,200]">`
+      + `<node text="Same as ID" clickable="true" bounds="[400,0][600,100]" />`
+      + `<node text="Set barcode value" clickable="true" bounds="[400,100][600,200]" />`
+      + `</node></hierarchy>`);
+    const children = popup
+      + win(15, 5, tree("Notification"), false, "TYPE_SYSTEM")
+      + win(14, 4, tree("Keyboard"), false, "TYPE_INPUT_METHOD")
+      + win(13, 3, tree("Other app", "other.app"))
+      + win(10, 0, tree("Lower layer"));
+    const xml = '<displays><display id="0">'
+      + win(16, 6, tree("Another instance of this app"))
+      + popup + win(11, 1, children + tree("Edit card", "demo.editor", 1), true)
+      + '</display><display id="1">' + win(20, 6, tree("Other display"), true) + '</display></displays>';
+    const { driver, readCalls } = makeArgvAdbStub("adb-popup",
+      `if [ "$4" = "wm" ]; then echo "Physical size: 360x720"; else echo '${xml}'; fi`);
+    const out = await driver.capture({ captureType: "state" });
+    if (!out.answered) throw new Error(out.error);
+    expect(out.reply.nodes?.map((n) => n.text).filter(Boolean)).toEqual(["Edit card", "Same as ID", "Set barcode value"]);
+    expect(out.reply.nodes?.map((n) => n.depth)).toEqual([0, 0, 1, 1]);
+    expect(out.reply.nodes?.[3]?.flags.clickable).toBe(true);
+    expect(out.reply.package_name).toBe("demo.editor");
+    expect(out.reply.screen_dimensions).toBe("720x360");
+    expect(readCalls()).toContainEqual(["-s", "emulator-5554", "exec-out", "uiautomator", "dump", "--windows", "/dev/tty"]);
+  });
+
+  test("accepts legacy single trees without treating incomplete or unknown window dumps as one tree", () => {
+    const single = tree("Editor");
+    expect(activeWindowXml(`<?xml version='1.0' ?>${single}UI hierchary dumped to: /dev/tty`)).toBe(single);
+    expect(activeWindowXml(single + tree("Unrelated"))).toBeUndefined();
+    expect(activeWindowXml(`<windows>${win(1, 0, single, true)}</windows>`)).toBeUndefined();
+    expect(activeWindowXml(`<displays><display id="0">${win(1, 0, single, true)}</display>`)).toBeUndefined();
+    const broken = win(1, 0, single, true).replace("<hierarchy rotation=\"0\">", "");
+    expect(activeWindowXml(`<displays><display id="0">${broken}</display></displays>`)).toBeUndefined();
+  });
+
+  test("uses the single-window dump when the window list has no active window", async () => {
+    const xml = '<displays><display id="0">' + win(10, 1, tree("Background")) + '</display></displays>';
+    const { driver } = makeArgvAdbStub("adb-no-active",
+      `if [ "$3" = "exec-out" ] && [ "$4" = "uiautomator" ]; then echo '${xml}'\n`
+      + `elif [ "$4" = "cat" ]; then echo '${tree("Focused")}'; fi`);
+    const out = await driver.capture({ captureType: "state" });
+    if (!out.answered) throw new Error(out.error);
+    expect(out.reply.nodes?.map((n) => n.text)).toEqual(["Focused"]);
+  });
+
   test("dumps a fallback tree to a fresh file on the phone and removes it", async () => {
     const oneLineAdb = join(dir, "adb-one-line");
     writeFileSync(oneLineAdb, `#!/bin/sh\necho "$*" >> "$0.log"\n`, { mode: 0o755 });
