@@ -1398,7 +1398,9 @@ export async function openAddress(
     return { screen, ...(opened.url ? { url: opened.url } : {}) };
   }
   const appId = resolveAppId(address.app, io.platform);
-  const fresh = opts?.freshLaunch === true && !!io.stopApp && (await io.stopApp(appId)).ok;
+  const stopped = opts?.freshLaunch ? await io.stopApp?.(appId) : undefined;
+  // WDA returns HTTP 400 when the requested bundle is already stopped. Its next launch is still cold.
+  const fresh = stopped?.ok === true || (io.platform === "ios" && stopped?.text === `app_not_running: ${appId}`);
   const opened = await io.openApp(appId);
   if (!opened.ok) throw new Error(launchRefused(address.app, appId, opened.text));
   let initial = await io.read(true);
