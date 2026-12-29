@@ -55,6 +55,19 @@ describe("ShownNumbers", () => {
     expect(shows(text, value)).toBe(false);
   });
 
+  test.each(["1亿 2万亿", "1億 2萬億"])("keeps adjacent large amounts separate in %s", (text) => {
+    const numbers = new ShownNumbers(text);
+    expect(numbers.has(100000000)).toBe(true);
+    expect(numbers.has(2000000000000)).toBe(true);
+    expect(numbers.has(100020000)).toBe(false);
+  });
+
+  test.each(["1百万亿", "1百萬億"])("does not verify a partial unit or an empty amount in %s", (text) => {
+    const numbers = new ShownNumbers(text);
+    expect(numbers.has(0)).toBe(false);
+    expect(numbers.has(1000000)).toBe(false);
+  });
+
   test("rejects non-finite numbers and overflowing digit strings", () => {
     const huge = "9".repeat(310);
     expect(shows("$1,299", Number.NaN)).toBe(false);
