@@ -368,63 +368,64 @@ async function checkIosWda(
     targetUrl = normalizeUrlBase(parsed);
   }
 
-  try {
-    const response = await fetchImpl(`${targetUrl}/status`, { signal: AbortSignal.timeout(WDA_PROBE_MS) });
-    if (response.ok) {
-      const payload: unknown = await response.json();
-      const value = isPlainObject(payload) && isPlainObject(payload.value) ? payload.value : undefined;
-      const ios = value && isPlainObject(value.ios) ? value.ios : undefined;
-      const os = value && isPlainObject(value.os) ? value.os : undefined;
-      const hasRunnerShape = Boolean(
-        value &&
-        value.ready === true &&
-        (ios || os || isPlainObject(value.build) || isPlainObject(value.lusor_settings)),
-      );
-      if (hasRunnerShape && value) {
-        const model = nonEmptyText(ios?.model) ?? nonEmptyText(value.device);
-        const iosVersion = nonEmptyText(os?.version);
-        const udid = nonEmptyText(value.udid) ?? nonEmptyText(ios?.udid);
-        const deviceParts = [model, iosVersion ? `iOS ${iosVersion}` : undefined].filter(Boolean);
-        const deviceInfo = deviceParts.length > 0 ? ` (${deviceParts.join(", ")})` : "";
-        return {
-          id: "ios_wda",
-          label: "iPhone (WebDriverAgent)",
-          status: "ok",
-          detail: `WebDriverAgent ready at ${targetUrl}${deviceInfo}; iproxy ${iproxyPath ? "available" : "not found"}`,
-          meta: {
-            url: targetUrl,
-            explicit: Boolean(explicitFlag || envRaw),
-            reachable: true,
-            iproxyAvailable: Boolean(iproxyPath),
-            ...(model ? { model } : {}),
-            ...(iosVersion ? { iosVersion } : {}),
-            ...(udid ? { udid } : {}),
-          },
-        };
-      }
-    }
-  } catch {
-  }
-
   const iproxyNote = iproxyPath ? "iproxy available" : "iproxy not found";
-  const fixParts = [
-    `Start the Lusor WebDriverAgent runner on an iPhone (isolated tunnel WDA or USB via iproxy 8100 8100) or an iOS Simulator, then pass --wda-url or set LUSOR_WDA_URL.`,
-  ];
-  if (!iproxyPath) {
-    fixParts.push("Install libimobiledevice if you need iproxy for USB forwarding.");
-  }
-
-  return {
+  const meta = { url: targetUrl, explicit: Boolean(explicitFlag || envRaw), iproxyAvailable: Boolean(iproxyPath) };
+  const problem = (detail: string, fix: string, reachable: boolean): DoctorCheck => ({
     id: "ios_wda",
     label: "iPhone (WebDriverAgent)",
     status: explicitFlag ? "fail" : "warn",
-    detail: `No WebDriverAgent runner answered at ${targetUrl} (${iproxyNote})`,
-    fix: fixParts.join(" "),
+    detail: `${detail} (${iproxyNote})`,
+    fix,
+    meta: { ...meta, reachable },
+  });
+
+  let response: Response;
+  try {
+    response = await fetchImpl(`${targetUrl}/status`, { signal: AbortSignal.timeout(WDA_PROBE_MS) });
+  } catch {
+    return problem(
+      `No WebDriverAgent runner answered at ${targetUrl}`,
+      "Start the Lusor WebDriverAgent runner on an iPhone (isolated tunnel WDA or USB via iproxy 8100 8100) or an iOS Simulator, then pass --wda-url or set LUSOR_WDA_URL." +
+        (iproxyPath ? "" : " Install libimobiledevice if you need iproxy for USB forwarding."),
+      false,
+    );
+  }
+
+  const checkUrl = "Check that --wda-url or LUSOR_WDA_URL points to the WebDriverAgent base URL. Lusor appends /status.";
+  if (!response.ok) return problem(`${targetUrl}/status returned HTTP ${response.status}`, checkUrl, true);
+
+  // A forwarded port can serve an unrelated page. Never echo its body in the report.
+  const payload: unknown = await response.json().catch(() => undefined);
+  const value = isPlainObject(payload) && isPlainObject(payload.value) ? payload.value : undefined;
+  if (value?.ready === false) {
+    return problem(
+      `WebDriverAgent at ${targetUrl} answered but is not ready`,
+      "Wait for the runner to finish starting and retry. If it stays unavailable, check the runner logs in Xcode.",
+      true,
+    );
+  }
+  const ios = value && isPlainObject(value.ios) ? value.ios : undefined;
+  const os = value && isPlainObject(value.os) ? value.os : undefined;
+  if (value?.ready !== true || !(ios || os || isPlainObject(value.build) || isPlainObject(value.lusor_settings))) {
+    return problem(`${targetUrl}/status returned an unexpected response`, checkUrl, true);
+  }
+
+  const model = nonEmptyText(ios?.model) ?? nonEmptyText(value.device);
+  const iosVersion = nonEmptyText(os?.version);
+  const udid = nonEmptyText(value.udid) ?? nonEmptyText(ios?.udid);
+  const deviceParts = [model, iosVersion ? `iOS ${iosVersion}` : undefined].filter(Boolean);
+  const deviceInfo = deviceParts.length > 0 ? ` (${deviceParts.join(", ")})` : "";
+  return {
+    id: "ios_wda",
+    label: "iPhone (WebDriverAgent)",
+    status: "ok",
+    detail: `WebDriverAgent ready at ${targetUrl}${deviceInfo}; ${iproxyNote}`,
     meta: {
-      url: targetUrl,
-      explicit: Boolean(explicitFlag || envRaw),
-      reachable: false,
-      iproxyAvailable: Boolean(iproxyPath),
+      ...meta,
+      reachable: true,
+      ...(model ? { model } : {}),
+      ...(iosVersion ? { iosVersion } : {}),
+      ...(udid ? { udid } : {}),
     },
   };
 }

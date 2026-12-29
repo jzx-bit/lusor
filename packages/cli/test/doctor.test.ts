@@ -709,6 +709,58 @@ describe("doctor --check-input", () => {
   });
 });
 
+describe("doctor WebDriverAgent diagnostics", () => {
+  const url = "http://127.0.0.1:8100";
+  async function diagnose(status: Response | Error, explicit = true) {
+    const report = await runDoctor({
+      homeDir: makeTempDir(),
+      cwd: makeTempDir(),
+      env: { DEEPSEEK_API_KEY: "sk-test" },
+      wdaUrl: explicit ? url : undefined,
+      whichImpl: () => undefined,
+      execImpl: makeExec({}),
+      fetchImpl: (async (input) => {
+        if (String(input) !== `${url}/status`) throw new Error("offline");
+        if (status instanceof Error) throw status;
+        return status;
+      }) as typeof fetch,
+    });
+    expect(report.ready.local).toBe(false);
+    expect(JSON.stringify(report)).not.toContain("private-response");
+    return report.checks.find((check) => check.id === "ios_wda")!;
+  }
+
+  test("reports a runner that answered but is not ready", async () => {
+    const check = await diagnose(Response.json({ value: { ready: false, message: "private-response" } }));
+    expect(check.status).toBe("fail");
+    expect(check.meta?.reachable).toBe(true);
+    expect(check.detail).toContain("not ready");
+    expect(check.fix).toContain("runner");
+  });
+
+  test("distinguishes a wrong HTTP endpoint from a missing runner", async () => {
+    const check = await diagnose(new Response("private-response", { status: 404 }), false);
+    expect(check.status).toBe("warn");
+    expect(check.meta?.reachable).toBe(true);
+    expect(check.detail).toContain("HTTP 404");
+    expect(check.fix).toContain("--wda-url");
+  });
+
+  test("identifies a non-WDA response without printing its contents", async () => {
+    for (const reply of [new Response("private-response"), Response.json({ ready: true })]) {
+      const check = await diagnose(reply);
+      expect(check.detail).toContain("unexpected response");
+      expect(check.meta?.reachable).toBe(true);
+    }
+  });
+
+  test("retains USB forwarding advice when the endpoint is unreachable", async () => {
+    const check = await diagnose(new Error("private-response"));
+    expect(check.meta?.reachable).toBe(false);
+    expect(check.fix).toContain("iproxy 8100 8100");
+  });
+});
+
 describe("runDoctor when adb devices fails", () => {
   async function failedAdbCheck(stderr: string) {
     const report = await runDoctor({
